@@ -1,0 +1,7 @@
+android-companion/.gradle/
+android-companion/build/
+android-companion/app/build/
+android-companion/wear/build/
+watch-zepp/node_modules/
+watch-zepp/dist/
+.DS_Store

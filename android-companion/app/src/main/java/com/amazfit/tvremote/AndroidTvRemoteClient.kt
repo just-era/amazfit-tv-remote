@@ -1,0 +1,443 @@
+package com.amazfit.tvremote
+
+import android.content.Context
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
+import java.io.DataInputStream
+import java.io.File
+import java.io.OutputStream
+import java.math.BigInteger
+import java.net.InetSocketAddress
+import java.security.KeyFactory
+import java.security.KeyPair
+import java.security.KeyPairGenerator
+import java.security.KeyStore
+import java.security.MessageDigest
+import java.security.PrivateKey
+import java.security.SecureRandom
+import java.security.Signature
+import java.security.cert.CertificateFactory
+import java.security.cert.X509Certificate
+import java.security.interfaces.RSAPublicKey
+import java.security.spec.PKCS8EncodedKeySpec
+import java.util.concurrent.Executors
+import javax.net.ssl.KeyManagerFactory
+import javax.net.ssl.SSLContext
+import javax.net.ssl.SSLSocket
+import javax.net.ssl.X509TrustManager
+
+class AndroidTvRemoteClient(private val context: Context) {
+
+    private val executor = Executors.newCachedThreadPool()
+
+    private var remoteSocket: SSLSocket? = null
+    private var remoteOut: OutputStream? = null
+    private var pairingSocket: SSLSocket? = null
+    private var pairingOut: OutputStream? = null
+    private var pairingServerCert: X509Certificate? = null
+    private var pairingIp: String = ""
+
+    @Volatile var isConnected: Boolean = false
+        private set
+
+    private val identity: Pair<PrivateKey, X509Certificate> by lazy { loadOrCreateIdentity() }
+
+    private fun buildSslContext(): SSLContext {
+        val (privKey, cert) = identity
+        val ks = KeyStore.getInstance(KeyStore.getDefaultType()).apply {
+            load(null, null)
+            setKeyEntry("atv", privKey, CharArray(0), arrayOf(cert))
+        }
+        val kmf = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm()).apply {
+            init(ks, CharArray(0))
+        }
+        val trustAll = object : X509TrustManager {
+            override fun checkClientTrusted(c: Array<out X509Certificate>?, a: String?) {}
+            override fun checkServerTrusted(c: Array<out X509Certificate>?, a: String?) {}
+            override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
+        }
+        return SSLContext.getInstance("TLS").apply {
+            init(kmf.keyManagers, arrayOf(trustAll), SecureRandom())
+        }
+    }
+
+    fun disconnect() {
+        isConnected = false
+        try { remoteSocket?.close() } catch (_: Exception) {}
+        try { pairingSocket?.close() } catch (_: Exception) {}
+        remoteSocket = null
+        remoteOut = null
+        pairingSocket = null
+        pairingOut = null
+    }
+
+    fun connect(ip: String, onNeedsPairing: () -> Unit, onState: (Boolean, String) -> Unit) {
+        disconnect()
+        executor.execute {
+            try {
+                val ssl = buildSslContext()
+                val sock = ssl.socketFactory.createSocket() as SSLSocket
+                sock.connect(InetSocketAddress(ip, 6466), 5000)
+                sock.startHandshake()
+                remoteSocket = sock
+                remoteOut = sock.outputStream
+
+                val inp = DataInputStream(sock.inputStream)
+                while (!sock.isClosed) {
+                    val frame = readVarintFrame(inp) ?: break
+                    val fields = parseTopFields(frame)
+                    when {
+                        fields.containsKey(1) -> {
+                            // TV sent RemoteConfigure -> reply with our RemoteConfigure
+                            val devInfo = pbBytes(1, "Amazfit Watch".toByteArray()) +
+                                pbBytes(2, "Amazfit".toByteArray()) +
+                                pbVarint(3, 1) +
+                                pbBytes(4, "1".toByteArray()) +
+                                pbBytes(5, "com.amazfit.tvremote".toByteArray()) +
+                                pbBytes(6, "1.0.0".toByteArray())
+                            val cfg = pbVarint(1, 622) + pbBytes(2, devInfo)
+                            sendVarintFrame(sock.outputStream, pbBytes(1, cfg))
+                        }
+                        fields.containsKey(2) -> {
+                            // TV sent RemoteSetActive -> reply with RemoteSetActive(622)
+                            sendVarintFrame(sock.outputStream, pbBytes(2, pbVarint(1, 622)))
+                            isConnected = true
+                            onState(true, "Android TV terhubung ($ip)!")
+                        }
+                        fields.containsKey(8) -> {
+                            // TV sent RemotePingRequest -> echo val1 in RemotePingResponse (field 9)
+                            val pingVal = parseFirstVarint(fields[8]!!)
+                            sendVarintFrame(sock.outputStream, pbBytes(9, pbVarint(1, pingVal)))
+                        }
+                        fields.containsKey(40) -> {
+                            isConnected = true
+                            onState(true, "Android TV siap dikontrol!")
+                        }
+                    }
+                }
+                if (!isConnected) {
+                    onNeedsPairing()
+                } else {
+                    isConnected = false
+                    onState(false, "Koneksi Android TV terputus")
+                }
+            } catch (e: Exception) {
+                isConnected = false
+                // Most often means certificate not paired yet -> trigger pairing!
+                onNeedsPairing()
+            }
+        }
+    }
+
+    fun startPairing(ip: String, onPinReady: (String) -> Unit, onError: (String) -> Unit) {
+        try { pairingSocket?.close() } catch (_: Exception) {}
+        pairingIp = ip
+        executor.execute {
+            try {
+                val ssl = buildSslContext()
+                val sock = ssl.socketFactory.createSocket() as SSLSocket
+                sock.connect(InetSocketAddress(ip, 6467), 6000)
+                sock.startHandshake()
+                pairingSocket = sock
+                pairingOut = sock.outputStream
+                pairingServerCert = sock.session.peerCertificates.firstOrNull() as? X509Certificate
+
+                val inp = DataInputStream(sock.inputStream)
+
+                // 1. Send PairingRequest (field 10)
+                val reqPayload = pbBytes(1, "com.amazfit.tvremote".toByteArray()) +
+                    pbBytes(2, "Amazfit TV Remote".toByteArray())
+                val msg1 = pbVarint(1, 2) + pbVarint(2, 200) + pbBytes(10, reqPayload)
+                sendVarintFrame(sock.outputStream, msg1)
+                readVarintFrame(inp) ?: throw Exception("TV menutup pairing request")
+
+                // 2. Send PairingOption (field 20): HEXADECIMAL (3), 6 symbols, preferred_role=INPUT (1)
+                val enc = pbVarint(1, 3) + pbVarint(2, 6)
+                val optPayload = pbBytes(1, enc) + pbVarint(3, 1)
+                val msg2 = pbVarint(1, 2) + pbVarint(2, 200) + pbBytes(20, optPayload)
+                sendVarintFrame(sock.outputStream, msg2)
+                readVarintFrame(inp) ?: throw Exception("TV menutup pairing option")
+
+                // 3. Send PairingConfiguration (field 30) -> TV displays 6-char hex PIN!
+                val cfgPayload = pbBytes(1, enc) + pbVarint(2, 1)
+                val msg3 = pbVarint(1, 2) + pbVarint(2, 200) + pbBytes(30, cfgPayload)
+                sendVarintFrame(sock.outputStream, msg3)
+                readVarintFrame(inp) ?: throw Exception("TV menutup pairing configuration")
+
+                onPinReady("Masukkan kode 6 karakter yang muncul di layar TV")
+            } catch (e: Exception) {
+                onError("Gagal mulai pairing Android TV: ${e.message}")
+            }
+        }
+    }
+
+    fun submitPairingPin(pinHex: String, onSuccess: () -> Unit, onError: (String) -> Unit) {
+        val clean = pinHex.trim().uppercase()
+        if (clean.length != 6) {
+            onError("Kode PIN harus 6 karakter (contoh: A1B2C3)")
+            return
+        }
+        executor.execute {
+            try {
+                val sock = pairingSocket ?: throw Exception("Sesi pairing tidak aktif")
+                val out = pairingOut ?: throw Exception("Stream pairing kosong")
+                val serverCert = pairingServerCert ?: throw Exception("Sertifikat TV tidak terbaca")
+                val clientPub = identity.second.publicKey as RSAPublicKey
+                val serverPub = serverCert.publicKey as RSAPublicKey
+
+                val pinBytes = hexToBytes(clean)
+                val md = MessageDigest.getInstance("SHA-256")
+                md.update(stripLeadingZero(clientPub.modulus.toByteArray()))
+                md.update(stripLeadingZero(clientPub.publicExponent.toByteArray()))
+                md.update(stripLeadingZero(serverPub.modulus.toByteArray()))
+                md.update(stripLeadingZero(serverPub.publicExponent.toByteArray()))
+                md.update(pinBytes, 1, 2) // last 2 bytes of 6-char hex code
+                val hash = md.digest()
+
+                if (hash[0] != pinBytes[0]) {
+                    onError("Kode PIN salah — cek kembali huruf/angka di layar TV")
+                    return@execute
+                }
+
+                // Send PairingSecret (field 40 -> field 1 = hash)
+                val secPayload = pbBytes(1, hash)
+                val msg4 = pbVarint(1, 2) + pbVarint(2, 200) + pbBytes(40, secPayload)
+                sendVarintFrame(out, msg4)
+
+                val ack = readVarintFrame(DataInputStream(sock.inputStream))
+                try { sock.close() } catch (_: Exception) {}
+                if (ack != null) {
+                    onSuccess()
+                } else {
+                    onError("Pairing ditolak oleh TV")
+                }
+            } catch (e: Exception) {
+                onError("Pairing gagal: ${e.message}")
+            }
+        }
+    }
+
+    fun sendKey(code: String): Boolean {
+        val out = remoteOut ?: return false
+        if (!isConnected) return false
+        val keyCode = mapAndroidKeyCode(code) ?: return false
+        executor.execute {
+            try {
+                // RemoteKeyInject (field 10): key_code (field 1), direction = SHORT (3) (field 2)
+                val keyMsg = pbVarint(1, keyCode.toLong()) + pbVarint(2, 3)
+                synchronized(out) {
+                    sendVarintFrame(out, pbBytes(10, keyMsg))
+                }
+            } catch (_: Exception) {
+                isConnected = false
+            }
+        }
+        return true
+    }
+
+    private fun mapAndroidKeyCode(code: String): Int? = when (code) {
+        "UP" -> 19
+        "DOWN" -> 20
+        "LEFT" -> 21
+        "RIGHT" -> 22
+        "OK" -> 23
+        "BACK" -> 4
+        "HOME" -> 3
+        "VOL_UP" -> 24
+        "VOL_DOWN" -> 25
+        "MUTE" -> 164
+        "POWER" -> 26
+        "CH_UP" -> 166
+        "CH_DOWN" -> 167
+        "PLAY_PAUSE" -> 85
+        "PREV" -> 88
+        "NEXT" -> 87
+        else -> null
+    }
+
+    // =========================================================================
+    // Minimal Protobuf Varint Framing Helpers
+    // =========================================================================
+    private fun encodeVarint(value: Long): ByteArray {
+        val baos = ByteArrayOutputStream()
+        var v = value
+        while (true) {
+            if ((v and 0x7FL.inv()) == 0L) {
+                baos.write(v.toInt())
+                break
+            } else {
+                baos.write(((v and 0x7F) or 0x80).toInt())
+                v = v ushr 7
+            }
+        }
+        return baos.toByteArray()
+    }
+
+    private fun pbVarint(fieldNum: Int, value: Long): ByteArray {
+        return encodeVarint(((fieldNum shl 3) or 0).toLong()) + encodeVarint(value)
+    }
+
+    private fun pbBytes(fieldNum: Int, payload: ByteArray): ByteArray {
+        return encodeVarint(((fieldNum shl 3) or 2).toLong()) + encodeVarint(payload.size.toLong()) + payload
+    }
+
+    private fun sendVarintFrame(out: OutputStream, msg: ByteArray) {
+        out.write(encodeVarint(msg.size.toLong()))
+        out.write(msg)
+        out.flush()
+    }
+
+    private fun readVarintFrame(inp: DataInputStream): ByteArray? {
+        var len = 0
+        var shift = 0
+        while (true) {
+            val b = inp.read()
+            if (b < 0) return null
+            len = len or ((b and 0x7F) shl shift)
+            if ((b and 0x80) == 0) break
+            shift += 7
+            if (shift > 28) return null
+        }
+        if (len <= 0 || len > 1_000_000) return ByteArray(0)
+        val buf = ByteArray(len)
+        inp.readFully(buf)
+        return buf
+    }
+
+    private fun parseTopFields(buf: ByteArray): Map<Int, ByteArray> {
+        val res = mutableMapOf<Int, ByteArray>()
+        var i = 0
+        while (i < buf.size) {
+            val (tag, next1) = readVarintFromBuf(buf, i)
+            i = next1
+            val field = (tag ushr 3).toInt()
+            val wire = (tag and 0x7).toInt()
+            when (wire) {
+                0 -> {
+                    val (v, next2) = readVarintFromBuf(buf, i)
+                    i = next2
+                    res[field] = encodeVarint(v)
+                }
+                2 -> {
+                    val (len, next2) = readVarintFromBuf(buf, i)
+                    i = next2
+                    val end = (i + len.toInt()).coerceAtMost(buf.size)
+                    res[field] = buf.copyOfRange(i, end)
+                    i = end
+                }
+                5 -> i += 4
+                1 -> i += 8
+                else -> break
+            }
+        }
+        return res
+    }
+
+    private fun parseFirstVarint(buf: ByteArray): Long {
+        if (buf.isEmpty()) return 0L
+        val (_, n1) = readVarintFromBuf(buf, 0)
+        if (n1 >= buf.size) return 0L
+        val (v, _) = readVarintFromBuf(buf, n1)
+        return v
+    }
+
+    private fun readVarintFromBuf(buf: ByteArray, start: Int): Pair<Long, Int> {
+        var res = 0L
+        var shift = 0
+        var idx = start
+        while (idx < buf.size) {
+            val b = buf[idx++].toInt() and 0xFF
+            res = res or ((b and 0x7F).toLong() shl shift)
+            if ((b and 0x80) == 0) break
+            shift += 7
+        }
+        return Pair(res, idx)
+    }
+
+    private fun hexToBytes(hex: String): ByteArray {
+        val out = ByteArray(hex.length / 2)
+        for (i in out.indices) {
+            out[i] = hex.substring(i * 2, i * 2 + 2).toInt(16).toByte()
+        }
+        return out
+    }
+
+    private fun stripLeadingZero(b: ByteArray): ByteArray {
+        return if (b.size > 1 && b[0] == 0.toByte()) b.copyOfRange(1, b.size) else b
+    }
+
+    // =========================================================================
+    // Pure-JDK Persistent RSA-2048 Self-Signed X.509 DER Certificate
+    // =========================================================================
+    private fun loadOrCreateIdentity(): Pair<PrivateKey, X509Certificate> {
+        val keyFile = File(context.filesDir, "atv_client_key.der")
+        val certFile = File(context.filesDir, "atv_client_cert.der")
+        if (keyFile.exists() && certFile.exists()) {
+            try {
+                val kf = KeyFactory.getInstance("RSA")
+                val priv = kf.generatePrivate(PKCS8EncodedKeySpec(keyFile.readBytes()))
+                val cf = CertificateFactory.getInstance("X.509")
+                val cert = cf.generateCertificate(ByteArrayInputStream(certFile.readBytes())) as X509Certificate
+                return Pair(priv, cert)
+            } catch (_: Exception) {}
+        }
+
+        val kpg = KeyPairGenerator.getInstance("RSA").apply { initialize(2048) }
+        val kp: KeyPair = kpg.generateKeyPair()
+        val certBytes = generateSelfSignedX509Der(kp)
+        keyFile.writeBytes(kp.private.encoded)
+        certFile.writeBytes(certBytes)
+        val cert = CertificateFactory.getInstance("X.509")
+            .generateCertificate(ByteArrayInputStream(certBytes)) as X509Certificate
+        return Pair(kp.private, cert)
+    }
+
+    private fun derTag(tag: Int, content: ByteArray): ByteArray {
+        val len = content.size
+        val lenBytes = when {
+            len < 128 -> byteArrayOf(len.toByte())
+            len < 256 -> byteArrayOf(0x81.toByte(), len.toByte())
+            else -> byteArrayOf(0x82.toByte(), (len shr 8).toByte(), (len and 0xFF).toByte())
+        }
+        return byteArrayOf(tag.toByte()) + lenBytes + content
+    }
+
+    private fun derSeq(vararg items: ByteArray): ByteArray {
+        val baos = ByteArrayOutputStream()
+        for (it in items) baos.write(it)
+        return derTag(0x30, baos.toByteArray())
+    }
+
+    private fun derSet(vararg items: ByteArray): ByteArray {
+        val baos = ByteArrayOutputStream()
+        for (it in items) baos.write(it)
+        return derTag(0x31, baos.toByteArray())
+    }
+
+    private fun generateSelfSignedX509Der(kp: KeyPair): ByteArray {
+        // OID sha256WithRSAEncryption: 1.2.840.113549.1.1.11
+        val sigAlg = derSeq(
+            derTag(0x06, byteArrayOf(0x2A, 0x86.toByte(), 0x48, 0x86.toByte(), 0xF7.toByte(), 0x0D, 0x01, 0x01, 0x0B)),
+            derTag(0x05, ByteArray(0))
+        )
+        // CN=AmazfitTVRemote
+        val cnOid = derTag(0x06, byteArrayOf(0x55, 0x04, 0x03))
+        val name = derSeq(derSet(derSeq(cnOid, derTag(0x0C, "AmazfitTVRemote".toByteArray()))))
+        // Validity: 2025-01-01 to 2045-01-01 (UTCTime)
+        val validity = derSeq(
+            derTag(0x17, "250101000000Z".toByteArray()),
+            derTag(0x17, "450101000000Z".toByteArray())
+        )
+        val version = derTag(0xA0, derTag(0x02, byteArrayOf(0x02))) // v3
+        val serial = derTag(0x02, BigInteger(64, SecureRandom()).abs().toByteArray())
+        val spki = kp.public.encoded // Already DER-encoded SubjectPublicKeyInfo
+
+        val tbs = derSeq(version, serial, sigAlg, name, validity, name, spki)
+        val sig = Signature.getInstance("SHA256withRSA").apply {
+            initSign(kp.private)
+            update(tbs)
+        }.sign()
+        val sigBitString = derTag(0x03, byteArrayOf(0x00) + sig)
+        return derSeq(tbs, sigAlg, sigBitString)
+    }
+}

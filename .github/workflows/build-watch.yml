@@ -1,0 +1,159 @@
+name: Build Zepp OS Watch Packages & QR
+
+on:
+  push:
+    branches: [ main ]
+    paths:
+      - 'watch-zepp/**'
+      - '.github/workflows/build-watch.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-watch:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install Zeus CLI & QR tools
+        run: |
+          sudo apt-get update && sudo apt-get install -y libcairo2
+          npm install -g @zeppos/zeus-cli@latest
+          pip install qrcode[pil]
+
+      - name: Install watch dependencies, sync assets & build .zab
+        working-directory: watch-zepp
+        run: |
+          npm install
+          node scripts/sync-assets.js
+          zeus build
+          ls -la dist/
+
+      - name: Extract all per-device .zpk packages & generate QR codes
+        run: |
+          python3 - <<'PY'
+          import glob, io, json, os, zipfile, qrcode
+
+          with open("watch-zepp/app.json", "r", encoding="utf-8") as f:
+              app_cfg = json.load(f)
+
+          source_map = {}
+          all_targets = list(app_cfg.get("targets", {}).keys())
+          for t_name, t_cfg in app_cfg.get("targets", {}).items():
+              for p in t_cfg.get("platforms", []):
+                  source_map[p["deviceSource"]] = t_name
+
+          zabs = glob.glob("watch-zepp/dist/*.zab")
+          assert zabs, "No .zab output found in watch-zepp/dist/"
+          zab_path = zabs[0]
+          print("Using ZAB:", zab_path)
+
+          os.makedirs("out-watch/dist", exist_ok=True)
+          with open(zab_path, "rb") as src, open("out-watch/dist/amazfit-tv-remote-watch.zab", "wb") as dst:
+              dst.write(src.read())
+
+          def patch_inner_zip_to_preview(inner_bytes):
+              in_buf = io.BytesIO(inner_bytes)
+              out_buf = io.BytesIO()
+              with zipfile.ZipFile(in_buf, "r") as zin, zipfile.ZipFile(out_buf, "w", compression=zipfile.ZIP_DEFLATED) as zout:
+                  for item in zin.infolist():
+                      data = zin.read(item.filename)
+                      if item.filename == "app.json":
+                          meta = json.loads(data.decode("utf-8"))
+                          pkg_info = meta.get("packageInfo") or {}
+                          pkg_info["mode"] = "preview"
+                          pkg_info["expiredTime"] = 315360000
+                          meta["packageInfo"] = pkg_info
+                          data = json.dumps(meta, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+                      zout.writestr(item, data)
+              return out_buf.getvalue()
+
+          def convert_zpk_to_preview(zpk_bytes):
+              in_buf = io.BytesIO(zpk_bytes)
+              out_buf = io.BytesIO()
+              with zipfile.ZipFile(in_buf, "r") as zin, zipfile.ZipFile(out_buf, "w", compression=zipfile.ZIP_DEFLATED) as zout:
+                  for item in zin.infolist():
+                      data = zin.read(item.filename)
+                      if item.filename in ("device.zip", "app-side.zip"):
+                          data = patch_inner_zip_to_preview(data)
+                      zout.writestr(item, data)
+              return out_buf.getvalue()
+
+          extracted = {}
+          with zipfile.ZipFile(zab_path, "r") as zf:
+              for name in zf.namelist():
+                  if not name.endswith(".zpk"):
+                      continue
+                  zpk_bytes = zf.read(name)
+                  matched_targets = set()
+                  try:
+                      with zipfile.ZipFile(io.BytesIO(zpk_bytes), "r") as zpk_zip:
+                          if "device.zip" in zpk_zip.namelist():
+                              dev_bytes = zpk_zip.read("device.zip")
+                              with zipfile.ZipFile(io.BytesIO(dev_bytes), "r") as dev_zip:
+                                  if "app.json" in dev_zip.namelist():
+                                      app_meta = json.loads(dev_zip.read("app.json").decode("utf-8"))
+                                      for p in app_meta.get("platforms", []):
+                                          ds = p.get("deviceSource")
+                                          if ds in source_map:
+                                              matched_targets.add(source_map[ds])
+                  except Exception as e:
+                      print("Inspect warning for", name, e)
+
+                  if not matched_targets:
+                      lower = name.lower()
+                      for cand in sorted(all_targets, key=len, reverse=True):
+                          if cand in lower:
+                              matched_targets.add(cand)
+                              break
+
+                  preview_zpk_bytes = convert_zpk_to_preview(zpk_bytes)
+                  for target in sorted(matched_targets):
+                      out_zpk = f"out-watch/dist/amazfit-wallet-{target}.zpk"
+                      with open(out_zpk, "wb") as f:
+                          f.write(preview_zpk_bytes)
+                      extracted[target] = out_zpk
+
+          missing = [t for t in all_targets if t not in extracted]
+          assert not missing, f"Missing targets: {missing}"
+
+          base_raw = "raw.githubusercontent.com/just-era/amazfit-tv-remote/watch-builds/dist"
+          for target in sorted(extracted.keys()):
+              url = f"zpkd1://{base_raw}/amazfit-wallet-{target}.zpk"
+              qr = qrcode.QRCode(
+                  version=None,
+                  error_correction=qrcode.constants.ERROR_CORRECT_M,
+                  box_size=10,
+                  border=4,
+              )
+              qr.add_data(url)
+              qr.make(fit=True)
+              img = qr.make_image(fill_color="black", back_color="white")
+              img.save(f"out-watch/dist/qr-{target}.png")
+          print(f"Generated {len(extracted)} QR codes cleanly!")
+          PY
+
+      - name: Push watch packages & QRs to watch-builds branch
+        run: |
+          rm -rf dist
+          mv out-watch/dist dist
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git checkout --orphan watch-builds
+          git reset
+          git add -f dist/
+          git commit -m "Build all 28 Amazfit QR & NFC Wallet (.zpk) & QR codes"
+          git push origin HEAD:watch-builds --force

@@ -1,0 +1,12 @@
+{
+  "name": "amazfit-tv-remote-watch",
+  "version": "1.0.0",
+  "description": "Universal Smart TV Remote for 28+ Amazfit Zepp OS 3.0+ watches",
+  "private": true,
+  "scripts": {
+    "sync-assets": "node scripts/sync-assets.js"
+  },
+  "dependencies": {
+    "@zeppos/zml": "0.0.43"
+  }
+}
