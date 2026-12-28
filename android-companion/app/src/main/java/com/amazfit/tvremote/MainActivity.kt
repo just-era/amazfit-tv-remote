@@ -26,6 +26,7 @@ class MainActivity : AppCompatActivity(), MessageClient.OnMessageReceivedListene
     private lateinit var prefs: android.content.SharedPreferences
     private lateinit var discovery: TvDiscoveryManager
     private lateinit var atvClient: AndroidTvRemoteClient
+    private lateinit var miLinkClient: MiLinkClient
     private lateinit var samLgClient: SamsungLgTvClient
     private lateinit var irClient: IrBlasterClient
     private lateinit var bridgeServer: TvRemoteBridgeServer
@@ -57,6 +58,7 @@ class MainActivity : AppCompatActivity(), MessageClient.OnMessageReceivedListene
         prefs = getSharedPreferences("amazfit_tv_remote", Context.MODE_PRIVATE)
         discovery = TvDiscoveryManager(this)
         atvClient = AndroidTvRemoteClient(this)
+        miLinkClient = MiLinkClient()
         samLgClient = SamsungLgTvClient(this)
         irClient = IrBlasterClient(this)
 
@@ -105,6 +107,7 @@ class MainActivity : AppCompatActivity(), MessageClient.OnMessageReceivedListene
         super.onDestroy()
         discovery.stop()
         atvClient.disconnect()
+        miLinkClient.disconnect()
         samLgClient.disconnect()
         bridgeServer.stop()
         try {
@@ -120,7 +123,7 @@ class MainActivity : AppCompatActivity(), MessageClient.OnMessageReceivedListene
     }
 
     private fun isAnyTvReady(): Boolean = when (activeTvType) {
-        "ANDROID_TV" -> atvClient.isConnected
+        "ANDROID_TV" -> miLinkClient.isConnected || atvClient.isConnected
         "SAMSUNG", "LG" -> samLgClient.isConnected
         "IR_BLASTER" -> irClient.isAvailable()
         else -> false
@@ -131,7 +134,7 @@ class MainActivity : AppCompatActivity(), MessageClient.OnMessageReceivedListene
         lastKeySent = code
         runOnUiThread { tvLastKey.text = "Tombol terakhir: $code" }
         return when (activeTvType) {
-            "ANDROID_TV" -> atvClient.sendKey(code)
+            "ANDROID_TV" -> if (miLinkClient.isConnected) miLinkClient.sendKey(code) else atvClient.sendKey(code)
             "SAMSUNG", "LG" -> samLgClient.sendKey(code)
             "IR_BLASTER" -> irClient.sendKey(irClient.supportedBrands[irBrandIdx], code)
             else -> false
@@ -384,19 +387,32 @@ class MainActivity : AppCompatActivity(), MessageClient.OnMessageReceivedListene
         if (activeTvName.isBlank()) activeTvName = "$activeTvType ($ip)"
 
         atvClient.disconnect()
+        miLinkClient.disconnect()
         samLgClient.disconnect()
 
         when (activeTvType) {
             "ANDROID_TV" -> {
-                updateStatus("Menghubungkan ke Android TV $ip...", false)
-                atvClient.connect(
+                updateStatus("Menghubungkan ke $activeTvName ($ip)...", false)
+                // Try Xiaomi MiLink (TCP 6091, zero pairing!) first; fallback to Android TV Remote v2
+                miLinkClient.connect(
                     ip = ip,
-                    onNeedsPairing = {
-                        runOnUiThread { startAndroidTvPairing(ip) }
+                    onSuccess = {
+                        connected = true
+                        runOnUiThread {
+                            updateStatus("TERHUBUNG via MiLink ($ip) — Tanpa PIN, siap dikontrol!", true)
+                        }
                     },
-                    onState = { ok, msg ->
-                        connected = ok
-                        runOnUiThread { updateStatus(msg, ok) }
+                    onUnavailable = {
+                        atvClient.connect(
+                            ip = ip,
+                            onNeedsPairing = {
+                                runOnUiThread { startAndroidTvPairing(ip) }
+                            },
+                            onState = { ok, msg ->
+                                connected = ok
+                                runOnUiThread { updateStatus(msg, ok) }
+                            }
+                        )
                     }
                 )
             }
