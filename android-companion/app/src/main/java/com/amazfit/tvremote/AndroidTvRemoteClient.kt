@@ -21,9 +21,11 @@ import java.security.cert.X509Certificate
 import java.security.interfaces.RSAPublicKey
 import java.security.spec.PKCS8EncodedKeySpec
 import java.util.concurrent.Executors
-import javax.net.ssl.KeyManagerFactory
+import java.net.Socket
+import java.security.Principal
 import javax.net.ssl.SSLContext
 import javax.net.ssl.SSLSocket
+import javax.net.ssl.X509ExtendedKeyManager
 import javax.net.ssl.X509TrustManager
 
 class AndroidTvRemoteClient(private val context: Context) {
@@ -44,21 +46,37 @@ class AndroidTvRemoteClient(private val context: Context) {
 
     private fun buildSslContext(): SSLContext {
         val (privKey, cert) = identity
-        val ks = KeyStore.getInstance(KeyStore.getDefaultType()).apply {
-            load(null, null)
-            setKeyEntry("atv", privKey, CharArray(0), arrayOf(cert))
-        }
-        val kmf = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm()).apply {
-            init(ks, CharArray(0))
+        // Custom X509ExtendedKeyManager guarantees client cert is ALWAYS sent during mTLS
+        // regardless of server CertificateRequest issuer list!
+        val keyManager = object : X509ExtendedKeyManager() {
+            override fun getClientAliases(keyType: String?, issuers: Array<out Principal>?): Array<String> = arrayOf("atv")
+            override fun chooseClientAlias(keyType: Array<out String>?, issuers: Array<out Principal>?, socket: Socket?): String = "atv"
+            override fun chooseEngineClientAlias(keyType: Array<out String>?, issuers: Array<out Principal>?, engine: javax.net.ssl.SSLEngine?): String = "atv"
+            override fun getServerAliases(keyType: String?, issuers: Array<out Principal>?): Array<String> = emptyArray()
+            override fun chooseServerAlias(keyType: String?, issuers: Array<out Principal>?, socket: Socket?): String? = null
+            override fun getCertificateChain(alias: String?): Array<X509Certificate> = arrayOf(cert)
+            override fun getPrivateKey(alias: String?): PrivateKey = privKey
         }
         val trustAll = object : X509TrustManager {
             override fun checkClientTrusted(c: Array<out X509Certificate>?, a: String?) {}
             override fun checkServerTrusted(c: Array<out X509Certificate>?, a: String?) {}
             override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
         }
-        return SSLContext.getInstance("TLS").apply {
-            init(kmf.keyManagers, arrayOf(trustAll), SecureRandom())
+        return SSLContext.getInstance("TLSv1.2").apply {
+            init(arrayOf(keyManager), arrayOf(trustAll), SecureRandom())
         }
+    }
+
+    private fun openTlsSocket(ip: String, port: Int, timeoutMs: Int): SSLSocket {
+        val ssl = buildSslContext()
+        val sock = ssl.socketFactory.createSocket() as SSLSocket
+        val supported = sock.supportedProtocols.toSet()
+        if (supported.contains("TLSv1.2")) {
+            sock.enabledProtocols = arrayOf("TLSv1.2")
+        }
+        sock.connect(InetSocketAddress(ip, port), timeoutMs)
+        sock.startHandshake()
+        return sock
     }
 
     fun disconnect() {
@@ -75,10 +93,7 @@ class AndroidTvRemoteClient(private val context: Context) {
         disconnect()
         executor.execute {
             try {
-                val ssl = buildSslContext()
-                val sock = ssl.socketFactory.createSocket() as SSLSocket
-                sock.connect(InetSocketAddress(ip, 6466), 5000)
-                sock.startHandshake()
+                val sock = openTlsSocket(ip, 6466, 5000)
                 remoteSocket = sock
                 remoteOut = sock.outputStream
 
@@ -88,24 +103,21 @@ class AndroidTvRemoteClient(private val context: Context) {
                     val fields = parseTopFields(frame)
                     when {
                         fields.containsKey(1) -> {
-                            // TV sent RemoteConfigure -> reply with our RemoteConfigure
                             val devInfo = pbBytes(1, "Amazfit Watch".toByteArray()) +
                                 pbBytes(2, "Amazfit".toByteArray()) +
                                 pbVarint(3, 1) +
                                 pbBytes(4, "1".toByteArray()) +
                                 pbBytes(5, "com.amazfit.tvremote".toByteArray()) +
-                                pbBytes(6, "1.0.0".toByteArray())
+                                pbBytes(6, "1.0.1".toByteArray())
                             val cfg = pbVarint(1, 622) + pbBytes(2, devInfo)
                             sendVarintFrame(sock.outputStream, pbBytes(1, cfg))
                         }
                         fields.containsKey(2) -> {
-                            // TV sent RemoteSetActive -> reply with RemoteSetActive(622)
                             sendVarintFrame(sock.outputStream, pbBytes(2, pbVarint(1, 622)))
                             isConnected = true
                             onState(true, "Android TV terhubung ($ip)!")
                         }
                         fields.containsKey(8) -> {
-                            // TV sent RemotePingRequest -> echo val1 in RemotePingResponse (field 9)
                             val pingVal = parseFirstVarint(fields[8]!!)
                             sendVarintFrame(sock.outputStream, pbBytes(9, pbVarint(1, pingVal)))
                         }
@@ -123,7 +135,6 @@ class AndroidTvRemoteClient(private val context: Context) {
                 }
             } catch (e: Exception) {
                 isConnected = false
-                // Most often means certificate not paired yet -> trigger pairing!
                 onNeedsPairing()
             }
         }
@@ -133,32 +144,30 @@ class AndroidTvRemoteClient(private val context: Context) {
         try { pairingSocket?.close() } catch (_: Exception) {}
         pairingIp = ip
         executor.execute {
+            var step = "TLS"
             try {
-                val ssl = buildSslContext()
-                val sock = ssl.socketFactory.createSocket() as SSLSocket
-                sock.connect(InetSocketAddress(ip, 6467), 6000)
-                sock.startHandshake()
+                val sock = openTlsSocket(ip, 6467, 6000)
                 pairingSocket = sock
                 pairingOut = sock.outputStream
                 pairingServerCert = sock.session.peerCertificates.firstOrNull() as? X509Certificate
 
                 val inp = DataInputStream(sock.inputStream)
 
-                // 1. Send PairingRequest (field 10)
+                step = "REQ"
                 val reqPayload = pbBytes(1, "com.amazfit.tvremote".toByteArray()) +
                     pbBytes(2, "Amazfit TV Remote".toByteArray())
                 val msg1 = pbVarint(1, 2) + pbVarint(2, 200) + pbBytes(10, reqPayload)
                 sendVarintFrame(sock.outputStream, msg1)
                 readVarintFrame(inp) ?: throw Exception("TV menutup pairing request")
 
-                // 2. Send PairingOption (field 20): HEXADECIMAL (3), 6 symbols, preferred_role=INPUT (1)
+                step = "OPT"
                 val enc = pbVarint(1, 3) + pbVarint(2, 6)
                 val optPayload = pbBytes(1, enc) + pbVarint(3, 1)
                 val msg2 = pbVarint(1, 2) + pbVarint(2, 200) + pbBytes(20, optPayload)
                 sendVarintFrame(sock.outputStream, msg2)
                 readVarintFrame(inp) ?: throw Exception("TV menutup pairing option")
 
-                // 3. Send PairingConfiguration (field 30) -> TV displays 6-char hex PIN!
+                step = "CFG"
                 val cfgPayload = pbBytes(1, enc) + pbVarint(2, 1)
                 val msg3 = pbVarint(1, 2) + pbVarint(2, 200) + pbBytes(30, cfgPayload)
                 sendVarintFrame(sock.outputStream, msg3)
@@ -166,7 +175,7 @@ class AndroidTvRemoteClient(private val context: Context) {
 
                 onPinReady("Masukkan kode 6 karakter yang muncul di layar TV")
             } catch (e: Exception) {
-                onError("Gagal mulai pairing Android TV: ${e.message}")
+                onError("Gagal pairing [$step]: ${e.message}")
             }
         }
     }

@@ -263,7 +263,7 @@ class MainActivity : AppCompatActivity(), MessageClient.OnMessageReceivedListene
             LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
         ).apply { topMargin = dp(18) })
 
-        root.addView(makeKeyRow(listOf("⏻ POWER" to "POWER", "▲ UP" to "UP", "🔇 MUTE" to "MUTE")))
+        root.addView(makeKeyRow(listOf("POWER" to "POWER", "▲ UP" to "UP", "🔇 MUTE" to "MUTE")))
         root.addView(makeKeyRow(listOf("◀ LEFT" to "LEFT", "● OK" to "OK", "▶ RIGHT" to "RIGHT")))
         root.addView(makeKeyRow(listOf("↩ BACK" to "BACK", "▼ DOWN" to "DOWN", "⌂ HOME" to "HOME")))
         root.addView(makeKeyRow(listOf("🔉 VOL -" to "VOL_DOWN", "⏯ PLAY" to "PLAY_PAUSE", "🔊 VOL +" to "VOL_UP")))
