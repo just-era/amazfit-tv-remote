@@ -62,21 +62,38 @@ class AndroidTvRemoteClient(private val context: Context) {
             override fun checkServerTrusted(c: Array<out X509Certificate>?, a: String?) {}
             override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
         }
-        return SSLContext.getInstance("TLSv1.2").apply {
+        return SSLContext.getInstance("TLS").apply {
             init(arrayOf(keyManager), arrayOf(trustAll), SecureRandom())
         }
     }
 
-    private fun openTlsSocket(ip: String, port: Int, timeoutMs: Int): SSLSocket {
+    private fun openTlsSocket(ip: String, port: Int, timeoutMs: Int, forceTls12: Boolean = false): SSLSocket {
+        // Connect plain TCP first so we distinguish TCP refused vs TLS handshake rejection
+        val plain = Socket()
+        plain.connect(InetSocketAddress(ip, port), timeoutMs)
+        plain.soTimeout = timeoutMs
+
         val ssl = buildSslContext()
-        val sock = ssl.socketFactory.createSocket() as SSLSocket
-        val supported = sock.supportedProtocols.toSet()
-        if (supported.contains("TLSv1.2")) {
-            sock.enabledProtocols = arrayOf("TLSv1.2")
+        val sock = ssl.socketFactory.createSocket(plain, ip, port, true) as SSLSocket
+        sock.useClientMode = true
+        if (forceTls12) {
+            val supported = sock.supportedProtocols.toSet()
+            if (supported.contains("TLSv1.2")) {
+                sock.enabledProtocols = arrayOf("TLSv1.2")
+            }
         }
-        sock.connect(InetSocketAddress(ip, port), timeoutMs)
         sock.startHandshake()
+        sock.soTimeout = 0
         return sock
+    }
+
+    private fun probePortOpen(ip: String, port: Int): Boolean = try {
+        Socket().use { s ->
+            s.connect(InetSocketAddress(ip, port), 1500)
+            true
+        }
+    } catch (_: Exception) {
+        false
     }
 
     fun disconnect() {
@@ -108,7 +125,7 @@ class AndroidTvRemoteClient(private val context: Context) {
                                 pbVarint(3, 1) +
                                 pbBytes(4, "1".toByteArray()) +
                                 pbBytes(5, "com.amazfit.tvremote".toByteArray()) +
-                                pbBytes(6, "1.0.1".toByteArray())
+                                pbBytes(6, "1.0.2".toByteArray())
                             val cfg = pbVarint(1, 622) + pbBytes(2, devInfo)
                             sendVarintFrame(sock.outputStream, pbBytes(1, cfg))
                         }
@@ -146,7 +163,14 @@ class AndroidTvRemoteClient(private val context: Context) {
         executor.execute {
             var step = "TLS"
             try {
-                val sock = openTlsSocket(ip, 6467, 6000)
+                // Brief pause after port 6466 close so TV remote service resets cleanly
+                Thread.sleep(400)
+                val sock = try {
+                    openTlsSocket(ip, 6467, 6000, forceTls12 = false)
+                } catch (_: Exception) {
+                    Thread.sleep(250)
+                    openTlsSocket(ip, 6467, 6000, forceTls12 = true)
+                }
                 pairingSocket = sock
                 pairingOut = sock.outputStream
                 pairingServerCert = sock.session.peerCertificates.firstOrNull() as? X509Certificate
@@ -175,7 +199,9 @@ class AndroidTvRemoteClient(private val context: Context) {
 
                 onPinReady("Masukkan kode 6 karakter yang muncul di layar TV")
             } catch (e: Exception) {
-                onError("Gagal pairing [$step]: ${e.message}")
+                val p6467 = probePortOpen(ip, 6467)
+                val p6091 = probePortOpen(ip, 6091)
+                onError("Gagal pairing [$step]: ${e.javaClass.simpleName}: ${e.message} (6467=$p6467, 6091=$p6091)")
             }
         }
     }
@@ -379,8 +405,8 @@ class AndroidTvRemoteClient(private val context: Context) {
     // Pure-JDK Persistent RSA-2048 Self-Signed X.509 DER Certificate
     // =========================================================================
     private fun loadOrCreateIdentity(): Pair<PrivateKey, X509Certificate> {
-        val keyFile = File(context.filesDir, "atv_client_key.der")
-        val certFile = File(context.filesDir, "atv_client_cert.der")
+        val keyFile = File(context.filesDir, "atv_client_key_v2.der")
+        val certFile = File(context.filesDir, "atv_client_cert_v2.der")
         if (keyFile.exists() && certFile.exists()) {
             try {
                 val kf = KeyFactory.getInstance("RSA")
@@ -424,24 +450,44 @@ class AndroidTvRemoteClient(private val context: Context) {
     }
 
     private fun generateSelfSignedX509Der(kp: KeyPair): ByteArray {
-        // OID sha256WithRSAEncryption: 1.2.840.113549.1.1.11
         val sigAlg = derSeq(
             derTag(0x06, byteArrayOf(0x2A, 0x86.toByte(), 0x48, 0x86.toByte(), 0xF7.toByte(), 0x0D, 0x01, 0x01, 0x0B)),
             derTag(0x05, ByteArray(0))
         )
-        // CN=AmazfitTVRemote
+        val cOid = derTag(0x06, byteArrayOf(0x55, 0x04, 0x06))
+        val oOid = derTag(0x06, byteArrayOf(0x55, 0x04, 0x0A))
         val cnOid = derTag(0x06, byteArrayOf(0x55, 0x04, 0x03))
-        val name = derSeq(derSet(derSeq(cnOid, derTag(0x0C, "AmazfitTVRemote".toByteArray()))))
-        // Validity: 2025-01-01 to 2045-01-01 (UTCTime)
+        val name = derSeq(
+            derSet(derSeq(cOid, derTag(0x13, "US".toByteArray()))),
+            derSet(derSeq(oOid, derTag(0x0C, "Amazfit".toByteArray()))),
+            derSet(derSeq(cnOid, derTag(0x0C, "atvremote".toByteArray())))
+        )
         val validity = derSeq(
-            derTag(0x17, "250101000000Z".toByteArray()),
+            derTag(0x17, "200101000000Z".toByteArray()),
             derTag(0x17, "450101000000Z".toByteArray())
         )
-        val version = derTag(0xA0, derTag(0x02, byteArrayOf(0x02))) // v3
-        val serial = derTag(0x02, BigInteger(64, SecureRandom()).abs().toByteArray())
-        val spki = kp.public.encoded // Already DER-encoded SubjectPublicKeyInfo
+        val version = derTag(0xA0, derTag(0x02, byteArrayOf(0x02)))
+        val serial = derTag(0x02, BigInteger(63, SecureRandom()).add(BigInteger.ONE).toByteArray())
+        val spki = kp.public.encoded
 
-        val tbs = derSeq(version, serial, sigAlg, name, validity, name, spki)
+        // X.509 v3 Extensions: BasicConstraints(CA:FALSE), KeyUsage, ExtendedKeyUsage(clientAuth)
+        val extBc = derSeq(
+            derTag(0x06, byteArrayOf(0x55, 0x1D, 0x13)),
+            derTag(0x01, byteArrayOf(0xFF.toByte())),
+            derTag(0x04, derSeq())
+        )
+        val extKu = derSeq(
+            derTag(0x06, byteArrayOf(0x55, 0x1D, 0x0F)),
+            derTag(0x01, byteArrayOf(0xFF.toByte())),
+            derTag(0x04, derTag(0x03, byteArrayOf(0x05, 0xA0.toByte())))
+        )
+        val extEku = derSeq(
+            derTag(0x06, byteArrayOf(0x55, 0x1D, 0x25)),
+            derTag(0x04, derSeq(derTag(0x06, byteArrayOf(0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x02))))
+        )
+        val extensions = derTag(0xA3, derSeq(extBc, extKu, extEku))
+
+        val tbs = derSeq(version, serial, sigAlg, name, validity, name, spki, extensions)
         val sig = Signature.getInstance("SHA256withRSA").apply {
             initSign(kp.private)
             update(tbs)
