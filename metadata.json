@@ -1,0 +1,5 @@
+{
+  "name": "Amazfit Smart TV Remote",
+  "description": "Universal Smart TV Remote for 28+ Amazfit Zepp OS & Wear OS watches supporting Android TV, MiLink, Samsung Tizen, LG webOS, and IR Blaster.",
+  "requestFramePermissions": []
+}

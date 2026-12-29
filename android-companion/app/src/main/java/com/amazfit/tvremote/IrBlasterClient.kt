@@ -49,6 +49,8 @@ class IrBlasterClient(context: Context) {
         "PLAY_PAUSE" -> 0x47
         "PREV" -> 0x45
         "NEXT" -> 0x48
+        "MENU" -> 0x1A
+        "INPUT" -> 0x01
         else -> null
     }
 
@@ -69,6 +71,8 @@ class IrBlasterClient(context: Context) {
         "PLAY_PAUSE" -> 0xB0
         "PREV" -> 0x8F
         "NEXT" -> 0x8E
+        "MENU" -> 0x43
+        "INPUT" -> 0x0B
         else -> null
     }
 
@@ -105,6 +109,7 @@ class IrBlasterClient(context: Context) {
         "BACK" -> 0x62
         "HOME" -> 0x60
         "PLAY_PAUSE" -> 0x32
+        "INPUT" -> 0x25
         else -> null
     }
 

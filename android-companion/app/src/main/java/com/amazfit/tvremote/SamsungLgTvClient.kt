@@ -24,6 +24,7 @@ class SamsungLgTvClient(private val context: Context) {
     private var lgPointerWs: WebSocket? = null
     private var activeType: String = ""
     private var activeIp: String = ""
+    @Volatile private var lgMuted: Boolean = false
     @Volatile var isConnected: Boolean = false
         private set
 
@@ -210,6 +211,8 @@ class SamsungLgTvClient(private val context: Context) {
         "PLAY_PAUSE" -> "KEY_PLAY_PAUSE"
         "PREV" -> "KEY_REWIND"
         "NEXT" -> "KEY_FF"
+        "MENU" -> "KEY_MENU"
+        "INPUT" -> "KEY_SOURCE"
         else -> null
     }
 
@@ -228,7 +231,10 @@ class SamsungLgTvClient(private val context: Context) {
         }
         if (ssapUri != null) {
             val obj = JSONObject().put("type", "request").put("id", "k_${System.currentTimeMillis()}").put("uri", ssapUri)
-            if (code == "MUTE") obj.put("payload", JSONObject().put("mute", true))
+            if (code == "MUTE") {
+                lgMuted = !lgMuted
+                obj.put("payload", JSONObject().put("mute", lgMuted))
+            }
             return ws.send(obj.toString())
         }
         val ptrBtn = when (code) {
@@ -239,8 +245,51 @@ class SamsungLgTvClient(private val context: Context) {
             "OK" -> "ENTER"
             "BACK" -> "BACK"
             "HOME" -> "HOME"
+            "MENU" -> "MENU"
+            "INPUT" -> "LIST"
             else -> return false
         }
         return lgPointerWs?.send("type:button\nname:$ptrBtn\n\n") ?: false
+    }
+
+    fun launchApp(appKey: String): Boolean {
+        val ws = activeWs ?: return false
+        if (!isConnected) return false
+        val normalized = appKey.uppercase()
+        return if (activeType == "SAMSUNG") {
+            val appId = when (normalized) {
+                "YOUTUBE" -> "111299001912"
+                "NETFLIX" -> "3201907018807"
+                "SPOTIFY" -> "3201606009684"
+                "PRIME" -> "3201512006785"
+                else -> return false
+            }
+            val msg = JSONObject()
+                .put("method", "ms.channel.emit")
+                .put("params", JSONObject()
+                    .put("event", "ed.apps.launch")
+                    .put("to", "host")
+                    .put("data", JSONObject()
+                        .put("appId", appId)
+                        .put("action_type", "DEEP_LINK")))
+            ws.send(msg.toString())
+        } else if (activeType == "LG") {
+            val appId = when (normalized) {
+                "YOUTUBE" -> "youtube.leanback.v4"
+                "NETFLIX" -> "netflix"
+                "SPOTIFY" -> "spotify-beehive"
+                "PRIME" -> "amazon"
+                "INPUT" -> "com.webos.app.hdmi1"
+                else -> return false
+            }
+            val obj = JSONObject()
+                .put("type", "request")
+                .put("id", "app_${System.currentTimeMillis()}")
+                .put("uri", "ssap://system.launcher/launch")
+                .put("payload", JSONObject().put("id", appId))
+            ws.send(obj.toString())
+        } else {
+            false
+        }
     }
 }

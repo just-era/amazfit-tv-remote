@@ -157,6 +157,8 @@ class MiLinkClient {
         "PLAY_PAUSE" -> 85
         "PREV" -> 88
         "NEXT" -> 87
+        "MENU" -> 82
+        "INPUT" -> 178
         else -> null
     }
 }

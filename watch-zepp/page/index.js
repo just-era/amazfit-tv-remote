@@ -3,6 +3,7 @@ import { createWidget, deleteWidget, widget, align, prop } from '@zos/ui'
 import { getDeviceInfo } from '@zos/device'
 import { Vibrator, VIBRATOR_SCENE_SHORT_MIDDLE } from '@zos/sensor'
 import { setPageBrightTime, resetPageBrightTime } from '@zos/display'
+import { onDigitalCrown, offDigitalCrown } from '@zos/interaction'
 
 Page(
   BasePage({
@@ -17,7 +18,8 @@ Page(
       pollTimer: null,
       vibrator: null,
       vibTimer: null,
-      statusWidget: null
+      statusWidget: null,
+      lastCrownTs: 0
     },
 
     onInit() {
@@ -33,6 +35,17 @@ Page(
       this.render()
       this.fetchStatus()
       this.state.pollTimer = setInterval(() => this.fetchStatus(), 4000)
+      try {
+        onDigitalCrown({
+          callback: (_key, degree) => {
+            const now = Date.now()
+            if (now - this.state.lastCrownTs < 220) return
+            this.state.lastCrownTs = now
+            if (degree > 0) this.sendKey('VOL_UP')
+            else if (degree < 0) this.sendKey('VOL_DOWN')
+          }
+        })
+      } catch (e) {}
     },
 
     onDestroy() {
@@ -40,6 +53,9 @@ Page(
         clearInterval(this.state.pollTimer)
         this.state.pollTimer = null
       }
+      try {
+        offDigitalCrown()
+      } catch (e) {}
       try {
         if (this.state.vibTimer) clearTimeout(this.state.vibTimer)
         if (this.state.vibrator) this.state.vibrator.stop()
