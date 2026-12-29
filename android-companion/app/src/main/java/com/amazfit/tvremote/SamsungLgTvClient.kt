@@ -24,11 +24,16 @@ class SamsungLgTvClient(private val context: Context) {
     private var lgPointerWs: WebSocket? = null
     private var activeType: String = ""
     private var activeIp: String = ""
+    private val sessionEpoch = java.util.concurrent.atomic.AtomicInteger(0)
     @Volatile private var lgMuted: Boolean = false
+    @Volatile private var manualDisconnect: Boolean = false
+    @Volatile private var pendingKey: String? = null
     @Volatile var isConnected: Boolean = false
         private set
 
     private var onStateChange: ((Boolean, String) -> Unit)? = null
+
+    fun hasTarget(): Boolean = activeIp.isNotBlank() && activeType.isNotBlank()
 
     private fun buildTrustAllClient(): OkHttpClient {
         val tm = object : X509TrustManager {
@@ -48,16 +53,27 @@ class SamsungLgTvClient(private val context: Context) {
             .build()
     }
 
-    fun disconnect() {
+    private fun resetSockets() {
+        sessionEpoch.incrementAndGet()
         isConnected = false
-        try { activeWs?.close(1000, "bye") } catch (_: Exception) {}
-        try { lgPointerWs?.close(1000, "bye") } catch (_: Exception) {}
+        val oldActive = activeWs
+        val oldPtr = lgPointerWs
         activeWs = null
         lgPointerWs = null
+        try { oldActive?.close(1000, "bye") } catch (_: Exception) {}
+        try { oldPtr?.close(1000, "bye") } catch (_: Exception) {}
+    }
+
+    fun disconnect() {
+        manualDisconnect = true
+        pendingKey = null
+        resetSockets()
     }
 
     fun connectSamsung(ip: String, onState: (Boolean, String) -> Unit) {
-        disconnect()
+        resetSockets()
+        manualDisconnect = false
+        val epoch = sessionEpoch.incrementAndGet()
         activeType = "SAMSUNG"
         activeIp = ip
         onStateChange = onState
@@ -67,18 +83,24 @@ class SamsungLgTvClient(private val context: Context) {
         val tokenParam = if (token.isNotBlank()) "&token=$token" else ""
 
         // Try secure port 8002 first (2018+ Tizen), fallback to 8001 on failure
-        openSamsungSocket("wss://$ip:8002/api/v2/channels/samsung.remote.control?name=$nameB64$tokenParam", fallbackUrl = "ws://$ip:8001/api/v2/channels/samsung.remote.control?name=$nameB64")
+        openSamsungSocket(
+            epoch,
+            "wss://$ip:8002/api/v2/channels/samsung.remote.control?name=$nameB64$tokenParam",
+            fallbackUrl = "ws://$ip:8001/api/v2/channels/samsung.remote.control?name=$nameB64"
+        )
     }
 
-    private fun openSamsungSocket(url: String, fallbackUrl: String?) {
+    private fun openSamsungSocket(epoch: Int, url: String, fallbackUrl: String?) {
         val req = Request.Builder().url(url).build()
         activeWs = client.newWebSocket(req, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
+                if (epoch != sessionEpoch.get() || manualDisconnect) return
                 isConnected = true
                 onStateChange?.invoke(true, "Terhubung ke Samsung TV ($activeIp) — klik Izinkan di TV jika muncul")
             }
 
             override fun onMessage(webSocket: WebSocket, text: String) {
+                if (epoch != sessionEpoch.get() || manualDisconnect) return
                 try {
                     val obj = JSONObject(text)
                     val ev = obj.optString("event")
@@ -89,29 +111,38 @@ class SamsungLgTvClient(private val context: Context) {
                         }
                         isConnected = true
                         onStateChange?.invoke(true, "Samsung TV siap dikontrol!")
+                        val queued = pendingKey
+                        pendingKey = null
+                        if (!queued.isNullOrBlank()) sendKey(queued)
                     } else if (ev == "ms.channel.unauthorized") {
+                        isConnected = false
                         onStateChange?.invoke(false, "Klik 'Izinkan / Allow' di layar Samsung TV")
                     }
                 } catch (_: Exception) {}
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                if (epoch != sessionEpoch.get() || manualDisconnect) return
                 if (fallbackUrl != null) {
-                    openSamsungSocket(fallbackUrl, null)
+                    openSamsungSocket(epoch, fallbackUrl, null)
                 } else {
                     isConnected = false
-                    onStateChange?.invoke(false, "Gagal konek Samsung TV: ${t.message}")
+                    onStateChange?.invoke(false, "Samsung TV terputus (${t.message}) — sambung ulang otomatis")
                 }
             }
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                if (epoch != sessionEpoch.get() || manualDisconnect) return
                 isConnected = false
+                onStateChange?.invoke(false, "Samsung TV menutup koneksi ($code) — sambung ulang otomatis")
             }
         })
     }
 
     fun connectLg(ip: String, onState: (Boolean, String) -> Unit) {
-        disconnect()
+        resetSockets()
+        manualDisconnect = false
+        val epoch = sessionEpoch.incrementAndGet()
         activeType = "LG"
         activeIp = ip
         onStateChange = onState
@@ -119,6 +150,7 @@ class SamsungLgTvClient(private val context: Context) {
         val req = Request.Builder().url("ws://$ip:3000").build()
         activeWs = client.newWebSocket(req, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
+                if (epoch != sessionEpoch.get() || manualDisconnect) return
                 val clientKey = prefs.getString("lg_key_$ip", "") ?: ""
                 val perms = JSONArray(listOf(
                     "LAUNCH", "LAUNCH_WEBAPP", "CONTROL_AUDIO", "CONTROL_DISPLAY",
@@ -141,6 +173,7 @@ class SamsungLgTvClient(private val context: Context) {
             }
 
             override fun onMessage(webSocket: WebSocket, text: String) {
+                if (epoch != sessionEpoch.get() || manualDisconnect) return
                 try {
                     val obj = JSONObject(text)
                     val type = obj.optString("type")
@@ -158,25 +191,56 @@ class SamsungLgTvClient(private val context: Context) {
                             .put("id", "ptr_1")
                             .put("uri", "ssap://com.webos.service.networkinput/getPointerInputSocket")
                         webSocket.send(ptrReq.toString())
+                        val queued = pendingKey
+                        pendingKey = null
+                        if (!queued.isNullOrBlank()) sendKey(queued)
                     } else if (id == "ptr_1") {
                         val sockPath = obj.optJSONObject("payload")?.optString("socketPath")
                         if (!sockPath.isNullOrBlank()) {
-                            lgPointerWs = client.newWebSocket(Request.Builder().url(sockPath).build(), object : WebSocketListener() {})
+                            val ptrReq = Request.Builder().url(sockPath).build()
+                            lgPointerWs = client.newWebSocket(ptrReq, object : WebSocketListener() {
+                                override fun onFailure(ws: WebSocket, t: Throwable, response: Response?) {
+                                    if (ws === lgPointerWs) lgPointerWs = null
+                                }
+                                override fun onClosed(ws: WebSocket, code: Int, reason: String) {
+                                    if (ws === lgPointerWs) lgPointerWs = null
+                                }
+                            })
                         }
                     }
                 } catch (_: Exception) {}
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                if (epoch != sessionEpoch.get() || manualDisconnect) return
                 isConnected = false
-                onStateChange?.invoke(false, "Gagal konek LG TV: ${t.message}")
+                onStateChange?.invoke(false, "LG TV terputus (${t.message}) — sambung ulang otomatis")
+            }
+
+            override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                if (epoch != sessionEpoch.get() || manualDisconnect) return
+                isConnected = false
+                onStateChange?.invoke(false, "LG TV menutup koneksi ($code) — sambung ulang otomatis")
             }
         })
     }
 
     fun sendKey(code: String): Boolean {
-        val ws = activeWs ?: return false
-        if (!isConnected) return false
+        val ws = activeWs
+        if (ws == null || !isConnected) {
+            // Transparently reconnect and send the queued key
+            val cb = onStateChange ?: return false
+            if (activeIp.isBlank() || manualDisconnect) return false
+            pendingKey = code
+            if (activeType == "SAMSUNG") {
+                connectSamsung(activeIp, cb)
+                return true
+            } else if (activeType == "LG") {
+                connectLg(activeIp, cb)
+                return true
+            }
+            return false
+        }
         return if (activeType == "SAMSUNG") {
             val sKey = mapSamsungKey(code) ?: return false
             val msg = JSONObject()

@@ -32,15 +32,23 @@ class AndroidTvRemoteClient(private val context: Context) {
 
     private val executor = Executors.newCachedThreadPool()
 
-    private var remoteSocket: SSLSocket? = null
-    private var remoteOut: OutputStream? = null
-    private var pairingSocket: SSLSocket? = null
-    private var pairingOut: OutputStream? = null
+    private val writeLock = Any()
+    private val sessionEpoch = java.util.concurrent.atomic.AtomicInteger(0)
+
+    @Volatile private var remoteSocket: SSLSocket? = null
+    @Volatile private var remoteOut: OutputStream? = null
+    @Volatile private var pairingSocket: SSLSocket? = null
+    @Volatile private var pairingOut: OutputStream? = null
     private var pairingServerCert: X509Certificate? = null
     private var pairingIp: String = ""
+    @Volatile private var lastIp: String = ""
+    @Volatile private var manualDisconnect: Boolean = false
+    @Volatile private var lastOnState: ((Boolean, String) -> Unit)? = null
 
     @Volatile var isConnected: Boolean = false
         private set
+
+    fun hasTarget(): Boolean = lastIp.isNotBlank()
 
     private val identity: Pair<PrivateKey, X509Certificate> by lazy { loadOrCreateIdentity() }
 
@@ -97,7 +105,10 @@ class AndroidTvRemoteClient(private val context: Context) {
     }
 
     fun disconnect() {
+        manualDisconnect = true
+        sessionEpoch.incrementAndGet()
         isConnected = false
+        lastIp = ""
         try { remoteSocket?.close() } catch (_: Exception) {}
         try { pairingSocket?.close() } catch (_: Exception) {}
         remoteSocket = null
@@ -107,15 +118,30 @@ class AndroidTvRemoteClient(private val context: Context) {
     }
 
     fun connect(ip: String, onNeedsPairing: () -> Unit, onState: (Boolean, String) -> Unit) {
-        disconnect()
+        manualDisconnect = false
+        lastIp = ip
+        lastOnState = onState
+        val epoch = sessionEpoch.incrementAndGet()
+        isConnected = false
+        try { remoteSocket?.close() } catch (_: Exception) {}
+        try { pairingSocket?.close() } catch (_: Exception) {}
+        remoteSocket = null
+        remoteOut = null
+
         executor.execute {
+            var everConnected = false
+            var dropReason = "Koneksi terputus"
             try {
                 val sock = openTlsSocket(ip, 6466, 5000)
+                if (epoch != sessionEpoch.get() || manualDisconnect) {
+                    try { sock.close() } catch (_: Exception) {}
+                    return@execute
+                }
                 remoteSocket = sock
                 remoteOut = sock.outputStream
 
                 val inp = DataInputStream(sock.inputStream)
-                while (!sock.isClosed) {
+                while (epoch == sessionEpoch.get() && !manualDisconnect && !sock.isClosed) {
                     val frame = readVarintFrame(inp) ?: break
                     val fields = parseTopFields(frame)
                     when {
@@ -125,34 +151,47 @@ class AndroidTvRemoteClient(private val context: Context) {
                                 pbVarint(3, 1) +
                                 pbBytes(4, "1".toByteArray()) +
                                 pbBytes(5, "com.amazfit.tvremote".toByteArray()) +
-                                pbBytes(6, "1.0.2".toByteArray())
+                                pbBytes(6, "1.0.4".toByteArray())
                             val cfg = pbVarint(1, 622) + pbBytes(2, devInfo)
-                            sendVarintFrame(sock.outputStream, pbBytes(1, cfg))
+                            synchronized(writeLock) {
+                                sendVarintFrame(sock.outputStream, pbBytes(1, cfg))
+                            }
                         }
                         fields.containsKey(2) -> {
-                            sendVarintFrame(sock.outputStream, pbBytes(2, pbVarint(1, 622)))
+                            synchronized(writeLock) {
+                                sendVarintFrame(sock.outputStream, pbBytes(2, pbVarint(1, 622)))
+                            }
+                            everConnected = true
                             isConnected = true
                             onState(true, "Android TV terhubung ($ip)!")
                         }
                         fields.containsKey(8) -> {
                             val pingVal = parseFirstVarint(fields[8]!!)
-                            sendVarintFrame(sock.outputStream, pbBytes(9, pbVarint(1, pingVal)))
+                            synchronized(writeLock) {
+                                sendVarintFrame(sock.outputStream, pbBytes(9, pbVarint(1, pingVal)))
+                            }
                         }
                         fields.containsKey(40) -> {
+                            everConnected = true
                             isConnected = true
                             onState(true, "Android TV siap dikontrol!")
                         }
                     }
                 }
-                if (!isConnected) {
-                    onNeedsPairing()
-                } else {
-                    isConnected = false
-                    onState(false, "Koneksi Android TV terputus")
-                }
+                dropReason = "TV menutup koneksi (EOF)"
             } catch (e: Exception) {
-                isConnected = false
-                onNeedsPairing()
+                dropReason = e.message ?: e.javaClass.simpleName
+            } finally {
+                if (epoch == sessionEpoch.get() && !manualDisconnect) {
+                    isConnected = false
+                    remoteSocket = null
+                    remoteOut = null
+                    if (!everConnected) {
+                        onNeedsPairing()
+                    } else {
+                        onState(false, "Android TV terputus ($dropReason) — siap sambung ulang otomatis")
+                    }
+                }
             }
         }
     }
@@ -253,19 +292,42 @@ class AndroidTvRemoteClient(private val context: Context) {
     }
 
     fun sendKey(code: String): Boolean {
-        val out = remoteOut ?: return false
-        if (!isConnected) return false
+        val ip = lastIp
+        if (ip.isBlank() || manualDisconnect) return false
         val keyCode = mapAndroidKeyCode(code) ?: return false
         executor.execute {
-            try {
-                // RemoteKeyInject (field 10): key_code (field 1), direction = SHORT (3) (field 2)
-                val keyMsg = pbVarint(1, keyCode.toLong()) + pbVarint(2, 3)
-                synchronized(out) {
-                    sendVarintFrame(out, pbBytes(10, keyMsg))
+            val keyMsg = pbVarint(1, keyCode.toLong()) + pbVarint(2, 3)
+            val payload = pbBytes(10, keyMsg)
+            val out = remoteOut
+            val sock = remoteSocket
+            if (isConnected && out != null && sock != null && !sock.isClosed) {
+                try {
+                    synchronized(writeLock) {
+                        sendVarintFrame(out, payload)
+                    }
+                    return@execute
+                } catch (e: Exception) {
+                    isConnected = false
+                    lastOnState?.invoke(false, "Android TV terputus (${e.message ?: e.javaClass.simpleName}) — menyambung ulang...")
                 }
-            } catch (_: Exception) {
-                isConnected = false
             }
+            // Reconnect once in the background and resend the queued key
+            val cb = lastOnState ?: return@execute
+            connect(ip, onNeedsPairing = {
+                cb(false, "Perlu pairing ulang dengan Android TV ($ip)")
+            }, onState = { ok, msg ->
+                cb(ok, msg)
+                if (ok) {
+                    val freshOut = remoteOut
+                    if (freshOut != null) {
+                        try {
+                            synchronized(writeLock) {
+                                sendVarintFrame(freshOut, payload)
+                            }
+                        } catch (_: Exception) {}
+                    }
+                }
+            })
         }
         return true
     }
@@ -287,6 +349,8 @@ class AndroidTvRemoteClient(private val context: Context) {
         "PLAY_PAUSE" -> 85
         "PREV" -> 88
         "NEXT" -> 87
+        "MENU" -> 82
+        "INPUT" -> 178
         else -> null
     }
 

@@ -58,7 +58,18 @@ class MainActivity : AppCompatActivity(), MessageClient.OnMessageReceivedListene
         prefs = getSharedPreferences("amazfit_tv_remote", Context.MODE_PRIVATE)
         discovery = TvDiscoveryManager(this)
         atvClient = AndroidTvRemoteClient(this)
-        miLinkClient = MiLinkClient()
+        miLinkClient = MiLinkClient().apply {
+            setStateCallbacks(
+                onReconnect = { msg ->
+                    connected = true
+                    runOnUiThread { updateStatus(msg, true) }
+                },
+                onDisconnect = { msg ->
+                    connected = false
+                    runOnUiThread { updateStatus(msg, false) }
+                }
+            )
+        }
         samLgClient = SamsungLgTvClient(this)
         irClient = IrBlasterClient(this)
 
@@ -134,8 +145,12 @@ class MainActivity : AppCompatActivity(), MessageClient.OnMessageReceivedListene
         lastKeySent = code
         runOnUiThread { tvLastKey.text = "Tombol terakhir: $code" }
         return when (activeTvType) {
-            "ANDROID_TV" -> if (miLinkClient.isConnected) miLinkClient.sendKey(code) else atvClient.sendKey(code)
-            "SAMSUNG", "LG" -> samLgClient.sendKey(code)
+            "ANDROID_TV" -> when {
+                miLinkClient.isConnected || miLinkClient.hasTarget() -> miLinkClient.sendKey(code)
+                atvClient.isConnected || atvClient.hasTarget() -> atvClient.sendKey(code)
+                else -> false
+            }
+            "SAMSUNG", "LG" -> if (samLgClient.isConnected || samLgClient.hasTarget()) samLgClient.sendKey(code) else false
             "IR_BLASTER" -> irClient.sendKey(irClient.supportedBrands[irBrandIdx], code)
             else -> false
         }
